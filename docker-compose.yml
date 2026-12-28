@@ -1,0 +1,113 @@
+# Host platform stack — deploys completely independently of any customer application.
+# Customer Docker images are registered dynamically via the API/Dashboard after startup.
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: mrds
+      POSTGRES_USER: mrds
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mrds_dev_password}
+    volumes:
+      - mrds_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mrds -d mrds"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: postgresql+psycopg2://mrds:${POSTGRES_PASSWORD:-mrds_dev_password}@postgres:5432/mrds
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-in-production-32-chars-minimum}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      DATABASE_URL: postgresql+psycopg2://mrds:${POSTGRES_PASSWORD:-mrds_dev_password}@postgres:5432/mrds
+      QUEUE_BACKEND: celery
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-in-production-32-chars-minimum}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      DASHBOARD_BASE_URL: ${DASHBOARD_BASE_URL:-http://localhost:8000}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000}
+      SLACK_ENABLED: ${SLACK_ENABLED:-false}
+      SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
+      EVALUATOR_MODE: ${EVALUATOR_MODE:-deterministic}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status == 200 else 1)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    # NOTE: Control plane intentionally has NO Docker socket mount.
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    container_name: mrds-worker
+    restart: unless-stopped
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      DATABASE_URL: postgresql+psycopg2://mrds:${POSTGRES_PASSWORD:-mrds_dev_password}@postgres:5432/mrds
+      QUEUE_BACKEND: celery
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-in-production-32-chars-minimum}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
+      WORKER_REQUIRE_DIGEST: ${WORKER_REQUIRE_DIGEST:-true}
+      WORKER_READ_ONLY_ROOTFS: ${WORKER_READ_ONLY_ROOTFS:-true}
+      WORKER_NETWORK_MODE: ${WORKER_NETWORK_MODE:-per_job_network}
+      WORKER_SELF_CONTAINER_NAME: mrds-worker
+      WORKER_DOCKER_NETWORK: ${WORKER_DOCKER_NETWORK:-mrds-eval-isolated}
+      WORKER_CONTAINER_CPUS: ${WORKER_CONTAINER_CPUS:-1.0}
+      WORKER_CONTAINER_MEMORY: ${WORKER_CONTAINER_MEMORY:-512m}
+      WORKER_CONTAINER_PIDS_LIMIT: ${WORKER_CONTAINER_PIDS_LIMIT:-256}
+      EVALUATOR_MODE: ${EVALUATOR_MODE:-deterministic}
+      SLACK_ENABLED: ${SLACK_ENABLED:-false}
+      SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
+    # For local dev ONLY. In production, isolate the execution worker on a dedicated VM/node
+    # with a sandbox runtime (gVisor/Firecracker/Kata) instead of mounting the host Docker socket.
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+volumes:
+  mrds_pgdata:

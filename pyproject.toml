@@ -1,0 +1,7 @@
+[tool.ruff]
+extend-exclude = [".venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+ignore = ["E501"]          # long lines allowed; no auto-formatter is enforced
+isort.known-first-party = ["app"]

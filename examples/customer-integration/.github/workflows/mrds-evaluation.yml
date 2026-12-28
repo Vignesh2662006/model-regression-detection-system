@@ -1,0 +1,142 @@
+# Example Customer GitHub Actions Workflow for MRDS Release Gating
+# Place this file in YOUR customer application repository at:
+#   .github/workflows/mrds-evaluation.yml
+#
+# Configure in GitHub Repository -> Settings -> Secrets and variables -> Actions:
+#
+#   Secrets (sensitive — never commit):
+#     MRDS_API_KEY       -> Generated in MRDS Dashboard -> CI/CD Integration (starts with mrds_live_)
+#                           NOTE: Authenticates with the MRDS API ONLY.
+#                           Registry credentials (for pulling private images) are configured
+#                           separately inside MRDS -> Registry Credentials (encrypted at rest).
+#
+#   Variables (non-sensitive configuration):
+#     MRDS_API_URL       -> [MANUAL_REQUIRED: MRDS_PUBLIC_API_BASE_URL]
+#     MRDS_PROJECT_ID    -> Your MRDS project ID (e.g. proj-xxxxxxxxxxxx)
+#     MRDS_APP_ID        -> Your MRDS registered application ID (e.g. app-xxxxxxxxxxxx)
+#     MRDS_DATASET_ID    -> Your MRDS golden dataset ID (e.g. ds-xxxxxxxxxxxx)
+
+name: MRDS Model Regression Gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write  # Allows pushing container image to GHCR using GITHUB_TOKEN
+
+jobs:
+  build-and-evaluate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout customer repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Authenticate to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push customer Docker image
+        id: build_push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+
+      - name: Trigger MRDS evaluation with immutable image digest
+        id: trigger_eval
+        env:
+          MRDS_API_URL: ${{ vars.MRDS_API_URL }}
+          MRDS_API_KEY: ${{ secrets.MRDS_API_KEY }}
+          MRDS_PROJECT_ID: ${{ vars.MRDS_PROJECT_ID }}
+          MRDS_APP_ID: ${{ vars.MRDS_APP_ID }}
+          MRDS_DATASET_ID: ${{ vars.MRDS_DATASET_ID }}
+          IMAGE_DIGEST: ${{ steps.build_push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MRDS_API_URL}" || -z "${MRDS_API_KEY}" ]]; then
+            echo "::error::Missing MRDS_API_URL variable or MRDS_API_KEY secret."
+            exit 1
+          fi
+          if [[ -z "${IMAGE_DIGEST}" ]]; then
+            echo "::error::Failed to capture immutable image digest from registry push."
+            exit 1
+          fi
+
+          RESPONSE_FILE=$(mktemp)
+          HTTP_STATUS=$(curl -sS -o "${RESPONSE_FILE}" -w "%{http_code}" \
+            -X POST "${MRDS_API_URL}/api/v1/evaluations" \
+            -H "X-API-Key: ${MRDS_API_KEY}" \
+            -H "Content-Type: application/json" \
+            -H "Idempotency-Key: ${GITHUB_REPOSITORY}-${GITHUB_SHA}-${GITHUB_RUN_ATTEMPT}" \
+            -d "{
+              \"project_id\": \"${MRDS_PROJECT_ID}\",
+              \"application_id\": \"${MRDS_APP_ID}\",
+              \"dataset_id\": \"${MRDS_DATASET_ID}\",
+              \"image_digest\": \"${IMAGE_DIGEST}\",
+              \"candidate_version\": \"sha-${GITHUB_SHA::8}\",
+              \"trigger_source\": \"github-actions\"
+            }")
+
+          if [[ "${HTTP_STATUS}" -lt 200 || "${HTTP_STATUS}" -ge 300 ]]; then
+            echo "::error::MRDS API rejected evaluation request (HTTP ${HTTP_STATUS}):"
+            cat "${RESPONSE_FILE}"
+            exit 1
+          fi
+
+          EVAL_ID=$(jq -r '.evaluation_id // empty' "${RESPONSE_FILE}")
+          if [[ -z "${EVAL_ID}" ]]; then
+            echo "::error::MRDS API response did not include evaluation_id."
+            cat "${RESPONSE_FILE}"
+            exit 1
+          fi
+
+          echo "evaluation_id=${EVAL_ID}" >> "${GITHUB_OUTPUT}"
+          echo "Queued MRDS evaluation: ${EVAL_ID} (digest: ${IMAGE_DIGEST})"
+
+      - name: Poll MRDS evaluation result and enforce release gate
+        env:
+          MRDS_API_URL: ${{ vars.MRDS_API_URL }}
+          MRDS_API_KEY: ${{ secrets.MRDS_API_KEY }}
+          EVAL_ID: ${{ steps.trigger_eval.outputs.evaluation_id }}
+        run: |
+          set -euo pipefail
+          STATUS="QUEUED"
+          for ATTEMPT in $(seq 1 60); do
+            STATUS_JSON=$(curl -sfS -H "X-API-Key: ${MRDS_API_KEY}" \
+              "${MRDS_API_URL}/api/v1/evaluations/${EVAL_ID}")
+            STATUS=$(echo "${STATUS_JSON}" | jq -r '.status')
+            DISPLAY=$(echo "${STATUS_JSON}" | jq -r '.display_status // .status')
+            echo "[${ATTEMPT}/60] status=${STATUS} (${DISPLAY})"
+            if [[ "${STATUS}" == "COMPLETED" || "${STATUS}" == "FAILED" || "${STATUS}" == "CANCELLED" ]]; then
+              break
+            fi
+            sleep 10
+          done
+
+          RESULTS=$(curl -sfS -H "X-API-Key: ${MRDS_API_KEY}" \
+            "${MRDS_API_URL}/api/v1/evaluations/${EVAL_ID}/results")
+          echo "${RESULTS}" | jq '{evaluation_id, status, display_status, release_decision, correctness, faithfulness, relevance, safety, avg_latency_ms, decision_reasons}'
+
+          if [[ "${STATUS}" != "COMPLETED" ]]; then
+            echo "::error::Evaluation did not complete cleanly (status=${STATUS}). Blocking release."
+            exit 1
+          fi
+
+          DECISION=$(echo "${RESULTS}" | jq -r '.release_decision // "NONE"')
+          if [[ "${DECISION}" != "APPROVED" ]]; then
+            echo "::error::MRDS release decision is ${DECISION}. Blocking deployment."
+            exit 1
+          fi
+          echo "MRDS release gate PASSED (APPROVED)."

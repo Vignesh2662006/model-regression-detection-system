@@ -1,0 +1,122 @@
+# Copy this workflow into YOUR external AI application repository at:
+#   .github/workflows/release-gate.yml
+#
+# Required GitHub repository secrets:
+#   MRDS_API_KEY       - Generated via POST /api/v1/auth/api-keys (or Dashboard -> CI/CD Integration)
+#
+# Required GitHub repository variables:
+#   MRDS_API_URL       - Deployed host platform URL (e.g. https://eval.yourcompany.com)
+#   MRDS_PROJECT_ID    - Your project ID (proj-...)
+#   MRDS_APP_ID        - Your registered application ID (app-...)
+#   MRDS_DATASET_ID    - Golden dataset ID (ds-...)
+
+name: AI Release Gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  evaluate-and-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run application unit tests
+        run: |
+          echo "Replace with your app's own test command (pytest / npm test / mvn test)"
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push candidate image (capture immutable digest)
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+
+      - name: Submit immutable digest to Model Regression Platform
+        id: submit
+        env:
+          MRDS_API_URL: ${{ vars.MRDS_API_URL }}
+          MRDS_API_KEY: ${{ secrets.MRDS_API_KEY }}
+          MRDS_PROJECT_ID: ${{ vars.MRDS_PROJECT_ID }}
+          MRDS_APP_ID: ${{ vars.MRDS_APP_ID }}
+          MRDS_DATASET_ID: ${{ vars.MRDS_DATASET_ID }}
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          RESP=$(curl -sSf -X POST "${MRDS_API_URL}/api/v1/evaluations" \
+            -H "X-API-Key: ${MRDS_API_KEY}" \
+            -H "Content-Type: application/json" \
+            -H "Idempotency-Key: ${{ github.repository }}-${{ github.sha }}-${{ github.run_attempt }}" \
+            -d "{
+              \"project_id\": \"${MRDS_PROJECT_ID}\",
+              \"application_id\": \"${MRDS_APP_ID}\",
+              \"dataset_id\": \"${MRDS_DATASET_ID}\",
+              \"image_digest\": \"${IMAGE_DIGEST}\",
+              \"candidate_version\": \"sha-${GITHUB_SHA::8}\",
+              \"trigger_source\": \"github-actions\"
+            }")
+          EVAL_ID=$(echo "$RESP" | jq -r '.evaluation_id')
+          echo "evaluation_id=${EVAL_ID}" >> "$GITHUB_OUTPUT"
+          echo "Submitted evaluation: ${EVAL_ID}"
+
+      - name: Poll until evaluation completes and enforce release decision
+        env:
+          MRDS_API_URL: ${{ vars.MRDS_API_URL }}
+          MRDS_API_KEY: ${{ secrets.MRDS_API_KEY }}
+          EVAL_ID: ${{ steps.submit.outputs.evaluation_id }}
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 60); do
+            STATUS_JSON=$(curl -sSf "${MRDS_API_URL}/api/v1/evaluations/${EVAL_ID}" \
+              -H "X-API-Key: ${MRDS_API_KEY}")
+            STATUS=$(echo "$STATUS_JSON" | jq -r '.status')
+            echo "Attempt ${i}: status=${STATUS}"
+            if [[ "$STATUS" == "COMPLETED" || "$STATUS" == "FAILED" || "$STATUS" == "CANCELLED" ]]; then
+              break
+            fi
+            sleep 10
+          done
+
+          RESULTS=$(curl -sSf "${MRDS_API_URL}/api/v1/evaluations/${EVAL_ID}/results" \
+            -H "X-API-Key: ${MRDS_API_KEY}")
+          echo "$RESULTS" | jq '{evaluation_id, status, release_decision, correctness, faithfulness, relevance, safety, decision_reasons}'
+
+          DECISION=$(echo "$RESULTS" | jq -r '.release_decision // "NONE"')
+          STATUS=$(echo "$RESULTS" | jq -r '.status')
+
+          if [[ "$STATUS" != "COMPLETED" ]]; then
+            echo "::error::Evaluation ended in non-completed state: ${STATUS}"
+            exit 1
+          fi
+          if [[ "$DECISION" == "BLOCKED" ]]; then
+            echo "::error::Release BLOCKED by regression gate."
+            exit 1
+          fi
+          if [[ "$DECISION" == "REVIEW_REQUIRED" ]]; then
+            echo "::error::Release requires manual review before deployment."
+            exit 1
+          fi
+          echo "Release APPROVED — safe to proceed to deployment stage."
+
+  deploy:
+    needs: evaluate-and-gate
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy approved candidate
+        run: echo "Replace with your production deployment command"

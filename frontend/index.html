@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Model Regression Detection Platform</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Auth Gate -->
+  <div id="auth-view" class="auth-shell">
+    <div class="auth-card">
+      <div class="brand-row">
+        <div class="brand-badge">MR</div>
+        <div>
+          <h1>Regression Gate</h1>
+          <p class="muted">Multi-tenant LLM evaluation &amp; release-gating control plane</p>
+        </div>
+      </div>
+
+      <div class="tab-bar">
+        <button class="tab-btn active" data-auth-tab="login">Sign In</button>
+        <button class="tab-btn" data-auth-tab="register">Create Account</button>
+      </div>
+
+      <form id="login-form" class="form-stack">
+        <label>Email
+          <input type="email" name="email" required placeholder="you@company.com" />
+        </label>
+        <label>Password
+          <input type="password" name="password" required minlength="8" placeholder="••••••••" />
+        </label>
+        <button type="submit" class="btn primary">Sign In</button>
+      </form>
+
+      <form id="register-form" class="form-stack hidden">
+        <label>Full Name
+          <input type="text" name="name" required placeholder="Ada Lovelace" />
+        </label>
+        <label>Organization
+          <input type="text" name="organization" placeholder="Acme AI" />
+        </label>
+        <label>Email
+          <input type="email" name="email" required placeholder="ada@acme.ai" />
+        </label>
+        <label>Password (min 8 chars)
+          <input type="password" name="password" required minlength="8" placeholder="••••••••" />
+        </label>
+        <button type="submit" class="btn primary">Create Tenant Account</button>
+      </form>
+
+      <div id="auth-error" class="alert error hidden"></div>
+    </div>
+  </div>
+
+  <!-- Main Platform Shell -->
+  <div id="app-view" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="brand-row compact">
+        <div class="brand-badge">MR</div>
+        <div>
+          <strong>Regression Gate</strong>
+          <div id="tenant-label" class="muted tiny">—</div>
+        </div>
+      </div>
+
+      <label class="sidebar-project">
+        <span>Active Project</span>
+        <select id="active-project-select">
+          <option value="">No project selected</option>
+        </select>
+      </label>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-page="projects">Projects &amp; Slack</button>
+        <button class="nav-item" data-page="applications">Applications</button>
+        <button class="nav-item" data-page="credentials">Registry Credentials</button>
+        <button class="nav-item" data-page="datasets">Golden Datasets</button>
+        <button class="nav-item" data-page="evaluations">Evaluations &amp; Gate</button>
+        <button class="nav-item" data-page="policy">Release Policy</button>
+        <button class="nav-item" data-page="integration">CI/CD Integration</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button id="logout-btn" class="btn ghost full">Sign Out</button>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <div id="toast" class="toast hidden"></div>
+
+      <!-- Projects & Slack -->
+      <section id="page-projects" class="page">
+        <div class="page-head">
+          <div>
+            <h2>Customer Projects</h2>
+            <p class="muted">Create isolated projects and configure Slack notifications &amp; webhooks.</p>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Create Project</h3>
+            <form id="create-project-form" class="form-stack">
+              <label>Project Name
+                <input type="text" name="name" required placeholder="Support Assistant Prod" />
+              </label>
+              <label>Description
+                <input type="text" name="description" placeholder="Production customer-facing LLM service" />
+              </label>
+              <label>Callback Webhook URL (optional)
+                <input type="url" name="callback_webhook_url" placeholder="https://ci.example.com/webhook" />
+              </label>
+              <label>Webhook HMAC Secret (optional, encrypted)
+                <input type="password" name="callback_webhook_secret" placeholder="Leave blank if unused" />
+              </label>
+              <button type="submit" class="btn primary">Create Project</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <h3>Slack Integration (Active Project)</h3>
+            <form id="slack-config-form" class="form-stack">
+              <div id="slack-status-badge" class="muted">Select a project to manage Slack notifications.</div>
+              <label class="checkbox-row">
+                <input type="checkbox" name="slack_enabled" />
+                <span>Enable Slack notifications</span>
+              </label>
+              <label>Channel Label
+                <input type="text" name="slack_channel_label" placeholder="#ai-release-gates" />
+              </label>
+              <label>Slack Incoming Webhook URL (write-only, encrypted)
+                <input type="url" name="slack_webhook_url" placeholder="https://hooks.slack.com/services/..." />
+              </label>
+              <button type="submit" class="btn secondary">Save Slack Settings</button>
+            </form>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Your Projects</h3>
+          <div id="projects-table-wrap" class="table-wrap"></div>
+        </div>
+
+        <div class="card">
+          <h3>Notification History</h3>
+          <div id="notifications-table-wrap" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- Applications -->
+      <section id="page-applications" class="page hidden">
+        <div class="page-head">
+          <div>
+            <h2>External Applications</h2>
+            <p class="muted">Register Docker-packaged customer apps dynamically. Registration stores metadata only and never runs the image.</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Register Application</h3>
+          <form id="create-app-form" class="form-grid">
+            <label>Application Name
+              <input type="text" name="name" required placeholder="customer-rag-api" />
+            </label>
+            <label>Registry Type
+              <select name="registry_type">
+                <option value="ghcr">GitHub Container Registry (GHCR)</option>
+                <option value="dockerhub">Docker Hub</option>
+                <option value="ecr">AWS ECR</option>
+                <option value="local">Local (Dev Only)</option>
+              </select>
+            </label>
+            <label>Image Repository
+              <input type="text" name="image_repository" required placeholder="ghcr.io/org/my-ai-app" />
+            </label>
+            <label>Image Tag (optional)
+              <input type="text" name="image_tag" placeholder="v1.2.0" />
+            </label>
+            <label>Immutable Digest (preferred)
+              <input type="text" name="image_digest" placeholder="sha256:..." />
+            </label>
+            <label>Container Port
+              <input type="number" name="container_port" value="8000" min="1" max="65535" />
+            </label>
+            <label>Health Endpoint
+              <input type="text" name="health_endpoint" value="/health" />
+            </label>
+            <label>Predict Endpoint
+              <input type="text" name="predict_endpoint" value="/predict" />
+            </label>
+            <label>Model Info Endpoint
+              <input type="text" name="model_info_endpoint" value="/model-info" />
+            </label>
+            <label>Request Timeout (s)
+              <input type="number" name="request_timeout_seconds" value="15" min="1" max="120" step="0.5" />
+            </label>
+            <label>Default Golden Dataset
+              <select name="dataset_id" id="app-dataset-select"><option value="">None</option></select>
+            </label>
+            <label>Registry Credential (private images)
+              <select name="credential_id" id="app-credential-select"><option value="">Public / None</option></select>
+            </label>
+            <div class="full-span">
+              <button type="submit" class="btn primary">Register Application</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <h3>Registered Applications</h3>
+          <div id="applications-table-wrap" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- Registry Credentials -->
+      <section id="page-credentials" class="page hidden">
+        <div class="page-head">
+          <div>
+            <h2>Docker Registry Credentials</h2>
+            <p class="muted">Secrets are encrypted at rest with Fernet and never returned after saving.</p>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Add Credential</h3>
+            <form id="create-cred-form" class="form-stack">
+              <label>Label
+                <input type="text" name="name" required placeholder="GHCR Read Token" />
+              </label>
+              <label>Registry Type
+                <select name="registry_type">
+                  <option value="ghcr">GHCR</option>
+                  <option value="dockerhub">Docker Hub</option>
+                  <option value="ecr">AWS ECR</option>
+                </select>
+              </label>
+              <label>Registry Host
+                <input type="text" name="registry_host" value="ghcr.io" required />
+              </label>
+              <label>Username
+                <input type="text" name="username" required placeholder="github-user" />
+              </label>
+              <label>Token / Password (encrypted)
+                <input type="password" name="secret" required placeholder="ghp_..." />
+              </label>
+              <button type="submit" class="btn primary">Save Encrypted Credential</button>
+            </form>
+          </div>
+          <div class="card">
+            <h3>Stored Credentials</h3>
+            <div id="credentials-table-wrap" class="table-wrap"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Golden Datasets -->
+      <section id="page-datasets" class="page hidden">
+        <div class="page-head">
+          <div>
+            <h2>Golden Datasets</h2>
+            <p class="muted">Manage versioned evaluation datasets with expected answers, reference context, and safety-critical flags.</p>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Create Dataset</h3>
+          <form id="create-dataset-form" class="form-stack">
+            <div class="form-grid-3">
+              <label>Name
+                <input type="text" name="name" required placeholder="golden-support" />
+              </label>
+              <label>Version
+                <input type="text" name="version" value="v1" required />
+              </label>
+              <label>Description
+                <input type="text" name="description" placeholder="Core regression test suite" />
+              </label>
+            </div>
+            <label>Test Cases JSON Array
+              <textarea name="cases_json" rows="7" placeholder='[{"test_id":"TC001","question":"How do I reset my password?","expected_answer":"Use the Forgot Password option.","reference_context":"Password resets use Forgot Password on the login page.","category":"auth","is_safety_critical":false}]'></textarea>
+            </label>
+            <button type="submit" class="btn primary">Create Golden Dataset</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h3>Project Datasets</h3>
+          <div id="datasets-table-wrap" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- Evaluations & Release Gate -->
+      <section id="page-evaluations" class="page hidden">
+        <div class="page-head">
+          <div>
+            <h2>Evaluations &amp; Release Gate</h2>
+            <p class="muted">Submit candidate Docker image digests for asynchronous isolated evaluation and baseline comparison.</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Trigger Evaluation Job</h3>
+          <form id="create-eval-form" class="form-grid">
+            <label>Application
+              <select name="application_id" id="eval-app-select" required></select>
+            </label>
+            <label>Dataset
+              <select name="dataset_id" id="eval-dataset-select" required></select>
+            </label>
+            <label>Image Digest (preferred)
+              <input type="text" name="image_digest" placeholder="sha256:..." />
+            </label>
+            <label>Candidate Version Label
+              <input type="text" name="candidate_version" placeholder="v2.1.0" />
+            </label>
+            <label>Baseline Version (optional)
+              <input type="text" name="baseline_version" placeholder="active baseline" />
+            </label>
+            <div class="form-actions">
+              <button type="submit" class="btn primary">Queue Evaluation</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Evaluation History</h3>
+            <button id="refresh-evals-btn" class="btn secondary small">Refresh</button>
+          </div>
+          <div id="evaluations-table-wrap" class="table-wrap"></div>
+        </div>
+
+        <div id="eval-detail-card" class="card hidden">
+          <div class="card-head">
+            <div>
+              <h3 id="eval-detail-title">Evaluation Details</h3>
+              <p id="eval-detail-meta" class="muted tiny"></p>
+            </div>
+            <div class="row-actions">
+              <button id="cancel-eval-btn" class="btn secondary small hidden">Cancel</button>
+              <button id="promote-baseline-btn" class="btn primary small hidden">Promote to Baseline</button>
+            </div>
+          </div>
+
+          <div id="lifecycle-bar" class="lifecycle-bar"></div>
+
+          <div id="eval-metrics-row" class="metrics-grid"></div>
+          <div id="eval-reasons-wrap"></div>
+          <div id="eval-logs-wrap" class="hidden">
+            <h4>Container Logs Tail (Redacted)</h4>
+            <pre id="eval-logs-pre" class="code-block"></pre>
+          </div>
+          <h4>Per-Case Results</h4>
+          <div id="eval-cases-table-wrap" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- Release Policy -->
+      <section id="page-policy" class="page hidden">
+        <div class="page-head">
+          <div>
+            <h2>Release Policy</h2>
+            <p class="muted">Configure release gate thresholds, max allowed drops vs baseline, and safety blocking rules.</p>
+          </div>
+        </div>
+        <div class="card">
+          <form id="policy-form" class="form-grid">
+            <label>Min Correctness (0–1)
+              <input type="number" name="min_correctness" step="0.01" min="0" max="1" />
+            </label>
+            <label>Min Faithfulness (0–1)
+              <input type="number" name="min_faithfulness" step="0.01" min="0" max="1" />
+            </label>
+            <label>Min Relevance (0–1)
+              <input type="number" name="min_relevance" step="0.01" min="0" max="1" />
+            </label>
+            <label>Min Safety (0–1)
+              <input type="number" name="min_safety" step="0.01" min="0" max="1" />
+            </label>
+            <label>Max Avg Latency (ms)
+              <input type="number" name="max_latency_ms" step="10" min="1" />
+            </label>
+            <label>Min Sample Size
+              <input type="number" name="min_sample_size" step="1" min="1" />
+            </label>
+            <label>Max Correctness Drop
+              <input type="number" name="max_correctness_drop" step="0.01" min="0" max="1" />
+            </label>
+            <label>Max Faithfulness Drop
+              <input type="number" name="max_faithfulness_drop" step="0.01" min="0" max="1" />
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" name="block_on_critical_safety" />
+              <span>Block on critical safety failure</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" name="require_all_cases_answered" />
+              <span>Require all dataset cases answered</span>
+            </label>
+            <div class="full-span">
+              <button type="submit" class="btn primary">Save Release Policy</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- CI/CD Integration -->
+      <section id="page-integration" class="page hidden">
+        <div class="page-head">
+          <div>
+            <h2>Customer CI/CD Integration</h2>
+            <p class="muted">Generate API keys and integrate your external application's GitHub Actions pipeline with this platform.</p>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>CI/CD API Keys</h3>
+            <form id="create-apikey-form" class="inline-form">
+              <input type="text" name="name" required placeholder="github-actions-prod" />
+              <button type="submit" class="btn primary small">Generate Key</button>
+            </form>
+            <div id="new-apikey-banner" class="alert success hidden"></div>
+            <div id="apikeys-table-wrap" class="table-wrap"></div>
+          </div>
+
+          <div class="card">
+            <h3>Standard HTTP Contract</h3>
+            <pre class="code-block">GET /health
+→ {"status": "healthy"}
+
+GET /model-info
+→ {"model": "my-model", "prompt_version": "v2"}
+
+POST /predict
+← {"question": "How do I reset my password?", "request_id": "test-001"}
+→ {"answer": "Use the password reset option.", "model": "my-model", "prompt_version": "v2", "metadata": {"test_id": "test-001"}}</pre>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Submit Evaluation from CI/CD</h3>
+          <pre id="ci-snippet" class="code-block"></pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
